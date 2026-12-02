@@ -189,3 +189,9 @@ tests_model/
 notes/
 
 .venv-mrjob
+
+# multitask train output
+runs/
+
+# bundled dataset descriptions (the data itself stays ignored)
+!datasets/*/dataset.yaml
