@@ -1,6 +1,6 @@
 """
-Write the English subtask 3 paragraphs in the layout of the multitask toolkit (origin/gk-toolkit), plus dataset files
-that describe them.
+Write the English subtask 3 paragraphs in the layout of the multitask toolkit (`python -m multitask`), plus dataset
+files that describe them.
 
 Data, in clean/toolkit/: the toolkit needs labelled train, val and test files, but SemEval's test has no gold labels.
 So, as in test_single_multilabel_multitask/compare_task_structures.py, validation is a set of whole articles held out

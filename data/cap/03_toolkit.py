@@ -1,6 +1,6 @@
 """
 Write dataset files that describe the CAP splits (clean/cap_{train,val,test}.csv, from 02_split.py) for the multitask
-toolkit (origin/gk-toolkit).
+toolkit (`python -m multitask`, see the top-level README).
 
 Each subtopic becomes a yes/no task, one vs rest. The toolkit binarises the subtopic column when it loads the file
 ("subtopic==X"), so the CSVs need no extra columns. Only subtopics with at least MIN_SUBTOPIC_TRAIN_ROWS train
