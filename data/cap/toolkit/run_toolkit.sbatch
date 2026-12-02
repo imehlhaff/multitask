@@ -31,6 +31,9 @@
 # Other settings: e.g. the plain-loss version of both structures, into the same results folders:
 #   sbatch --array=0-7 --export=ALL,METHOD=plain,EXTRA= run_toolkit.sbatch
 # Runs whose result.json exists are skipped, so after a failure resubmit only the failed indices.
+# Smoke test first: one epoch, into smoke/ instead of results/ (sbatch passes your shell's variables on):
+#   RESULTS=smoke COMMON="--stop-metric auc --max-length 64 --fast-batches 8 --epochs 1" SINGLE_CHUNK=2 \
+#       sbatch --array=0,8 run_toolkit.sbatch
 #
 # Results go to results/<structure>/<run>/ (result.json, predictions.npz). Summarise each folder on its own:
 # `multitask report` merges runs by name, and the structures share run names. Its per-task F1 is mostly the "no"
@@ -83,6 +86,8 @@ METHOD=${METHOD:-famo_consf1_m5}
 EXTRA=${EXTRA---stage2}
 COMMON=${COMMON---stop-metric auc --max-length 64 --fast-batches 8}
 SINGLE_CHUNK=${SINGLE_CHUNK:-18}
+# Where runs go: results/<structure>/. Set RESULTS=smoke for a test job, so its runs don't count as done
+RESULTS=${RESULTS:-results}
 SEEDS=(42 1 2 3)
 STRUCTURES=(by_major flat)
 
@@ -91,7 +96,7 @@ if [ "$i" -lt 8 ]; then
     structure=${STRUCTURES[$((i / 4))]}
     seed=${SEEDS[$((i % 4))]}
     data="cap_subtopics_${structure}.yaml"
-    out="results/${structure}"
+    out="${RESULTS}/${structure}"
     args=(--method "$METHOD" $EXTRA)
 else
     # Groups don't matter with one output per model, so use the flat file. This job's chunk of the subtopic tasks:
@@ -99,7 +104,7 @@ else
     seed=${SEEDS[$(((i - 8) / 9))]}
     chunk=$(((i - 8) % 9))
     data="cap_subtopics_flat.yaml"
-    out="results/single_task"
+    out="${RESULTS}/single_task"
     tasks=$(python -c "
 import sys, yaml
 names = [t['name'] for t in yaml.safe_load(open('$data'))['tasks']]
