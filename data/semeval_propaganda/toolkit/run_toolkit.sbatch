@@ -57,6 +57,9 @@ module load python
 source activate multitask
 # After activation: conda's activate scripts read unset variables
 set -u
+# `module load python` puts the cluster Anaconda's old libstdc++ on LD_LIBRARY_PATH, ahead of the env's own. SciPy
+# (imported by the toolkit through scikit-learn) needs the newer one, or fails with "CXXABI_1.3.15 not found".
+export LD_LIBRARY_PATH="$CONDA_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
 # TensorFlow compiles some GPU kernels at runtime and needs CUDA's libdevice and ptxas for it, from pip's
 # nvidia-cuda-nvcc-cu12. Put its ptxas ahead of older ones on PATH. Without this, the first GPU op fails with "JIT
