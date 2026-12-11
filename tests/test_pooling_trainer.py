@@ -468,3 +468,155 @@ class TestMultiplePoolsIntegration:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+# ######################################################################
+#  SECTION: POOLED LOSS ("loss": "pooled")
+# ######################################################################
+
+POOLED = {'p': {'tasks': ['t2', 't3'], 'strategy': 'max', 'loss': 'pooled'}}
+TYPES = {'t0': 'a', 't1': 'a', 't2': 'b', 't3': 'b'}
+
+
+def _bce(y, p):
+    p = np.clip(p, 1e-7, 1 - 1e-7)
+    return -(y * np.log(p) + (1 - y) * np.log(1 - p))
+
+
+def _batch(seed=0, n=8):
+    rng = np.random.RandomState(seed)
+    y_true = {t: rng.randint(0, 2, size=(n, 1)).astype(np.float32) for t in TASK_NAMES_4}
+    y_true['t0'][0] = -1
+    y_true['t2'][1] = -1                      # one constituent masked: pool still labelled
+    y_true['t2'][2] = y_true['t3'][2] = -1    # every constituent masked: pool masked
+    y_pred = {t: rng.uniform(0.05, 0.95, size=(n, 1)).astype(np.float32) for t in TASK_NAMES_4}
+    return y_true, y_pred
+
+
+class TestPooledLossConfig:
+
+    def test_default_is_constituents(self):
+        cfg = ModelConfig(task_structure=[[2], [2, 2]], task_names=TASK_NAMES_4,
+                          output_pools={'p': {'tasks': ['t2', 't3'], 'strategy': 'max'}})
+        assert cfg.get_pool_config('p')['loss'] == 'constituents'
+
+    def test_pooled_accepted(self):
+        cfg = ModelConfig(task_structure=[[2], [2, 2]], task_names=TASK_NAMES_4,
+                          output_pools=POOLED)
+        assert cfg.get_pool_config('p')['loss'] == 'pooled'
+
+    @pytest.mark.parametrize("pool,match", [
+        ({'tasks': ['t2', 't3'], 'strategy': 'max', 'loss': 'sum'}, "not valid"),
+        ({'tasks': ['t2', 't3'], 'strategy': 'mean', 'loss': 'pooled'}, "strategy 'max'"),
+    ])
+    def test_invalid(self, pool, match):
+        with pytest.raises(ValueError, match=match):
+            ModelConfig(task_structure=[[2], [2, 2]], task_names=TASK_NAMES_4,
+                        output_pools={'p': pool})
+
+    def test_pooled_needs_binary_constituents(self):
+        with pytest.raises(ValueError, match="binary constituent"):
+            ModelConfig(task_structure=[[2], [2, 2]], task_names=TASK_NAMES_4,
+                        task_types=['binary', 'binary', 'multiclass', 'binary'],
+                        num_classes_per_task=[2, 2, 3, 2], output_pools=POOLED)
+
+
+class TestPooledLoss:
+
+    def test_constituents_default_is_unchanged(self):
+        """A pool without 'loss' leaves the loss exactly as with no pool."""
+        y_true, y_pred = _batch()
+        cw = [{0: 1.0, 1: 2.0}, {0: 0.7, 1: 1.5}, {0: 1.2, 1: 0.4}, {0: 1.0, 1: 1.0}]
+        tw = [1.0, 1.0, 2.0, 2.0]
+        plain = Trainer(make_model(), TrainingConfig())._build_loss_function(
+            4, cw, tw, task_type_mapping=TYPES)
+        pooled_off = Trainer(make_model({'p': {'tasks': ['t2', 't3'], 'strategy': 'max'}}),
+                             TrainingConfig())._build_loss_function(
+            4, cw, tw, task_type_mapping=TYPES)
+        assert float(plain(y_true, y_pred)) == float(pooled_off(y_true, y_pred))
+
+    def test_matches_hand_computation(self):
+        y_true, y_pred = _batch()
+        cw = [{0: 1.0, 1: 2.0}, {0: 0.7, 1: 1.5}, {0: 9.0, 1: 9.0}, {0: 9.0, 1: 9.0}]
+        tw = [1.0, 1.0, 2.0, 2.0]
+        pw = {'p': {0: 0.5, 1: 3.0}}
+        loss = Trainer(make_model(POOLED), TrainingConfig())._build_loss_function(
+            4, cw, tw, task_type_mapping=TYPES, pool_class_weights=pw)
+
+        total, count = 0.0, 0.0
+        for i, t in enumerate(['t0', 't1']):      # type 'a': nu 1, |T_a| = 2
+            y, p = y_true[t].ravel(), y_pred[t].ravel()
+            m = y != -1
+            w = np.where(y == 0, cw[i][0], cw[i][1])
+            total += np.sum(_bce(np.where(m, y, 0), p) * w * m) * 1.0 / 2
+            count += m.sum()
+        # type 'b' is the pool alone: nu 2, |T_b| = 1; the constituents'
+        # own class weights (9) are not used
+        y = np.maximum(y_true['t2'], y_true['t3']).ravel()
+        p = np.maximum(y_pred['t2'], y_pred['t3']).ravel()
+        m = y != -1
+        w = np.where(y == 0, 0.5, 3.0)
+        total += np.sum(_bce(np.where(m, y, 0), p) * w * m) * 2.0
+        count += m.sum()
+        assert m.sum() == 7  # only the row with both constituents masked drops
+        np.testing.assert_allclose(float(loss(y_true, y_pred)), total / (count + 1e-7),
+                                   rtol=1e-5)
+
+    def test_pool_counts_as_one_task_in_a_shared_type(self):
+        """With t1 in the pool's task-type, |T_k| = 2 (t1 + the pool)."""
+        y_true, y_pred = _batch()
+        cw = [{0: 1.0, 1: 1.0}] * 4
+        types = {'t0': 'a', 't1': 'b', 't2': 'b', 't3': 'b'}
+        loss = Trainer(make_model(POOLED), TrainingConfig())._build_loss_function(
+            4, cw, [1.0] * 4, task_type_mapping=types)
+        terms, count = 0.0, 0.0
+        for t, f in (('t0', 1.0), ('t1', 0.5)):
+            y, p = y_true[t].ravel(), y_pred[t].ravel()
+            m = y != -1
+            terms += np.sum(_bce(np.where(m, y, 0), p) * m) * f
+            count += m.sum()
+        y = np.maximum(y_true['t2'], y_true['t3']).ravel()
+        p = np.maximum(y_pred['t2'], y_pred['t3']).ravel()
+        m = y != -1
+        terms += np.sum(_bce(np.where(m, y, 0), p) * m) * 0.5
+        count += m.sum()
+        np.testing.assert_allclose(float(loss(y_true, y_pred)), terms / (count + 1e-7),
+                                   rtol=1e-5)
+
+    def test_gradient_reaches_only_the_highest_head(self):
+        y_true, y_pred = _batch()
+        loss = Trainer(make_model(POOLED), TrainingConfig())._build_loss_function(
+            4, [{0: 1.0, 1: 1.0}] * 4, [1.0] * 4, task_type_mapping=TYPES)
+        preds = {t: tf.Variable(v) for t, v in y_pred.items()}
+        with tf.GradientTape() as tape:
+            value = loss(y_true, {t: v * 1.0 for t, v in preds.items()})
+        g2, g3 = (g.numpy().ravel() for g in tape.gradient(value, [preds['t2'], preds['t3']]))
+        top2 = y_pred['t2'].ravel() > y_pred['t3'].ravel()
+        labelled = (np.maximum(y_true['t2'], y_true['t3']) != -1).ravel()
+        assert np.all(g3[top2] == 0) and np.all(g2[~top2] == 0)
+        assert np.all((g2 + g3)[labelled] != 0) and np.all((g2 + g3)[~labelled] == 0)
+
+    def test_constituents_must_share_a_task_type(self):
+        types = {'t0': 'a', 't1': 'a', 't2': 'a', 't3': 'b'}
+        with pytest.raises(ValueError, match="share one task-type"):
+            Trainer(make_model(POOLED), TrainingConfig())._build_loss_function(
+                4, [{0: 1.0, 1: 1.0}] * 4, [1.0] * 4, task_type_mapping=types)
+
+    def test_pool_class_weights_from_training_labels(self):
+        ds = make_dataset_with_masking()
+        trainer = Trainer(make_model(POOLED), TrainingConfig())
+        got = trainer._compute_pool_class_weights(ds)
+        y = np.concatenate([np.maximum(l['t2'].numpy(), l['t3'].numpy()) for _, l in ds])
+        y = y[y != -1].astype(int)
+        n0, n1 = np.bincount(y, minlength=2)
+        assert got['p'] == pytest.approx({0: len(y) / (2 * n0), 1: len(y) / (2 * n1)})
+
+    def test_fit_and_evaluate(self):
+        model = make_model(POOLED)
+        trainer = Trainer(model, TrainingConfig(epochs=1))
+        ds = make_dataset_with_masking()
+        history, thresholds = trainer.fit(ds, ds, num_tasks=4, verbose=0,
+                                          task_type_mapping=TYPES)
+        assert np.isfinite(history.history['loss'][0])
+        assert 'p' in thresholds
+        results = trainer.evaluate(ds)
+        assert 'p' in results['pool_metrics']

@@ -312,9 +312,12 @@ class ModelConfig:
     
     Output Pools: 
         Optional grouping of final task outputs into aggregate predictions.
-        Pooling is applied at inference time only and training uses individual task
-        losses. This is useful when multiple tasks should be summarized
-        into a coarser prediction
+        By default pooling is applied at inference time only and training uses
+        individual task losses. With "loss": "pooled" (binary 'max' pools),
+        training uses the pooled output instead: the constituent heads leave
+        the loss and one term compares the max of their predictions with
+        "any constituent positive". This is useful when multiple tasks should
+        be summarized into a coarser prediction
     Format: Dict mapping pool name to pool configuration dict:
             {
                 "pool_name": {
@@ -322,6 +325,9 @@ class ModelConfig:
                     "strategy": "max",                    # pooling op: 'max', 'mean', 'min' (required)
                     "task_type": "binary",                # type of pooled output (default: 'binary')
                     "num_classes": 2,                     # classes for pooled output (default: 2)
+                    "loss": "constituents",               # what training sees: each constituent
+                                                          # head on its own label (default), or
+                                                          # "pooled": one term on the pooled output
                 }
             }
     """
@@ -530,6 +536,8 @@ class ModelConfig:
             7. Optional task_type is valid
             8. Optional num_classes is >= 2
             9. Each pool references at least 2 tasks
+            10. Optional loss is 'constituents' or 'pooled'; 'pooled' needs a
+                binary pool of binary tasks with strategy 'max'
         """
         if self.output_pools is None:
             return
@@ -548,6 +556,7 @@ class ModelConfig:
         task_name_set = set(self.task_names)
         valid_strategies = {'max', 'mean', 'min'}
         valid_pool_types = {'binary', 'multiclass', 'multilabel'}
+        valid_pool_losses = {'constituents', 'pooled'}
         
         # Track which tasks have already been assigned to a pool.
         # A task can only belong to one pool — otherwise the semantics of
@@ -651,6 +660,30 @@ class ModelConfig:
                     f"Pool '{pool_name}': task_type is 'multiclass' but num_classes={pool_num_classes}. "
                     f"Multiclass pools should have num_classes >= 3."
                 )
+
+            # --- Validate optional 'loss' field (default: 'constituents') ---
+            pool_loss = pool_cfg.get('loss', 'constituents')
+            if pool_loss not in valid_pool_losses:
+                raise ValueError(
+                    f"Pool '{pool_name}': loss '{pool_loss}' is not valid. "
+                    f"Must be one of {valid_pool_losses}"
+                )
+            if pool_loss == 'pooled':
+                if strategy != 'max' or pool_task_type != 'binary':
+                    raise ValueError(
+                        f"Pool '{pool_name}': loss 'pooled' needs strategy 'max' and "
+                        f"task_type 'binary', got '{strategy}' / '{pool_task_type}'"
+                    )
+                if self.task_types is not None:
+                    non_binary = [
+                        t for t in constituent_tasks
+                        if self.task_types[list(self.task_names).index(t)] != 'binary'
+                    ]
+                    if non_binary:
+                        raise ValueError(
+                            f"Pool '{pool_name}': loss 'pooled' needs binary constituent "
+                            f"tasks; not binary: {non_binary}"
+                        )
     
     # output pool helpers
     @property
@@ -685,7 +718,7 @@ class ModelConfig:
             pool_name: Name of the pool.
             
         Returns:
-            Dict with keys: 'tasks', 'strategy', 'task_type', 'num_classes'.
+            Dict with keys: 'tasks', 'strategy', 'task_type', 'num_classes', 'loss'.
             Optional fields are populated with their defaults so callers
             always receive a complete dict.
             
@@ -704,6 +737,7 @@ class ModelConfig:
             'strategy': raw['strategy'],
             'task_type': raw.get('task_type', 'binary'),
             'num_classes': raw.get('num_classes', 2),
+            'loss': raw.get('loss', 'constituents'),
         }
     
     def get_pool_task_type(self, pool_name: str) -> str:

@@ -550,6 +550,7 @@ class TestPoolHelperMethods:
             "strategy": "max",
             "task_type": "binary",
             "num_classes": 2,
+            "loss": "constituents",
         }
 
     def test_get_pool_config_explicit_fields(self, cfg_with_pools):
@@ -559,6 +560,7 @@ class TestPoolHelperMethods:
             "strategy": "mean",
             "task_type": "multilabel",
             "num_classes": 4,
+            "loss": "constituents",
         }
 
     def test_get_pool_config_returns_copy(self, cfg_with_pools):

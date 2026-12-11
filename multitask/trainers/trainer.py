@@ -195,7 +195,8 @@ class Trainer:
         class_weights: List[Dict[int, float]],
         task_weights: List[float],
         task_type_mapping: Optional[Dict[str, str]] = None,
-        mask_value: Optional[float] = None
+        mask_value: Optional[float] = None,
+        pool_class_weights: Optional[Dict[str, Dict[int, float]]] = None
     ) -> Callable:
         """Build multi-task loss function with task-specific losses.
         
@@ -218,6 +219,15 @@ class Trainer:
         Class weighting: Each class within a task can have importance weight applied,
         handling class imbalance. Weights are automatically computed based on class
         frequencies (inversely proportional).
+
+        Pooled loss: for an output pool with ``"loss": "pooled"`` (binary,
+        strategy 'max'), the constituent heads are left out of the loss and
+        replaced by one binary term on max(constituent predictions), the
+        model's pooled output, against max(constituent labels) ("any
+        constituent positive"; masked only when every constituent is masked).
+        The term carries its own class weights (``pool_class_weights``) and
+        the task-type weight ν_k of its constituents, and counts as one task
+        in that task-type's |T_k|. All constituents must share one task-type.
         
         Args:
             num_tasks: Total number of output tasks
@@ -228,6 +238,9 @@ class Trainer:
             task_type_mapping: Optional mapping from task name to task-type id.
                               If omitted, each task is treated as its own task-type.
             mask_value: Value indicating missing labels to be excluded (default: -1)
+            pool_class_weights: Class weights {0: w, 1: w} per pool trained with
+                               the pooled loss (computed in fit() if not provided;
+                               uniform if missing here)
             
         Returns:
             Loss function that takes (y_true_dict, y_pred_dict) and returns scalar loss
@@ -238,17 +251,48 @@ class Trainer:
         # NEW: resolve task-type structure for 1/|T_k| within-type factor
         task_names = self.model.task_names or [f'task_{i}' for i in range(num_tasks)]
         resolved_task_type_mapping = self._resolve_task_type_mapping(task_type_mapping)
+
+        # Pools trained on their pooled output: their constituents leave the
+        # loss, and each pool is one task of its constituents' task-type.
+        pooled_loss_pools = self._pooled_loss_pools()
+        pooled_constituents = {t for tasks in pooled_loss_pools.values() for t in tasks}
+        pool_task_type: Dict[str, str] = {}
+        for pool_name, tasks in pooled_loss_pools.items():
+            types = {resolved_task_type_mapping[t] for t in tasks}
+            if len(types) != 1:
+                raise ValueError(
+                    f"Pool '{pool_name}' uses the pooled loss, so its constituent tasks "
+                    f"must share one task-type; got {sorted(types)}"
+                )
+            pool_task_type[pool_name] = types.pop()
+
         task_type_to_tasks: Dict[str, List[str]] = {}
         for task_name in task_names:
+            if task_name in pooled_constituents:
+                continue
             task_type = resolved_task_type_mapping[task_name]
             task_type_to_tasks.setdefault(task_type, []).append(task_name)
+        for pool_name, task_type in pool_task_type.items():
+            task_type_to_tasks.setdefault(task_type, []).append(pool_name)
         
         # Per-task 1/|T_k| factor, indexed by task index
         within_type_factors = []
         for task_name in task_names:
             task_type = resolved_task_type_mapping[task_name]
-            within_type_factors.append(1.0 / max(len(task_type_to_tasks[task_type]), 1))
+            within_type_factors.append(1.0 / max(len(task_type_to_tasks.get(task_type, [])), 1))
         within_type_factors_tf = tf.cast(within_type_factors, tf.float32)
+
+        # Per pooled-loss pool: (constituents, class weights, ν_k / |T_k|)
+        pooled_terms = []
+        for pool_name, tasks in pooled_loss_pools.items():
+            weights = (pool_class_weights or {}).get(pool_name, {0: 1.0, 1: 1.0})
+            nu_k = float(task_weights[list(task_names).index(tasks[0])])
+            factor = nu_k / len(task_type_to_tasks[pool_task_type[pool_name]])
+            pooled_terms.append((pool_name, list(tasks), float(weights.get(0, 1.0)),
+                                 float(weights.get(1, 1.0)), factor))
+            print(f"Pooled loss for '{pool_name}' (max of {len(tasks)} heads): class weights "
+                  f"{{0: {float(weights.get(0, 1.0)):.4f}, 1: {float(weights.get(1, 1.0)):.4f}}}, "
+                  f"nu_k/|T_k|={factor:.6f}")
         
         task_weights_tf = tf.cast(task_weights, tf.float32)
         
@@ -299,6 +343,8 @@ class Trainer:
             num_valid_samples = 0
             
             for real_idx, task_name in enumerate(self.model.task_names):
+                if task_name in pooled_constituents:
+                    continue  # trained through its pool's term below
                 y_task_true = y_true_dict[task_name]
                 y_task_pred = y_pred_dict[task_name]
                 task_type = self.model.config.get_task_type(real_idx)
@@ -384,6 +430,26 @@ class Trainer:
                 
                 weighted_loss = (loss_val * mask * task_weights_tf[real_idx] * within_type_factors_tf[real_idx])
                 total_loss += tf.reduce_sum(weighted_loss)
+                num_valid_samples += tf.reduce_sum(mask)
+
+            for pool_name, tasks, cw0, cw1, factor in pooled_terms:
+                # Pooled label: the max of the constituent labels. mask_value
+                # (-1) is below both classes, so it is masked only when every
+                # constituent is. Pooled prediction: the max of the constituent
+                # predictions, the same tensor as the model's pooled output.
+                y_true_flat = tf.reduce_max(tf.stack(
+                    [tf.reshape(tf.cast(y_true_dict[t], tf.float32), [-1]) for t in tasks],
+                    axis=1), axis=1)
+                y_pred_flat = tf.reduce_max(tf.stack(
+                    [tf.reshape(tf.cast(y_pred_dict[t], tf.float32), [-1]) for t in tasks],
+                    axis=1), axis=1)
+                mask_val = tf.cast(mask_value, tf.float32)
+                mask = tf.cast(tf.not_equal(y_true_flat, mask_val), tf.float32)
+                safe_labels = tf.where(mask > 0, y_true_flat, tf.zeros_like(y_true_flat))
+                loss_val = tf.reshape(tf.keras.losses.binary_crossentropy(
+                    tf.reshape(safe_labels, [-1, 1]), tf.reshape(y_pred_flat, [-1, 1])), [-1])
+                sample_weights = tf.where(tf.equal(y_true_flat, 0), cw0, cw1)
+                total_loss += tf.reduce_sum(loss_val * sample_weights * mask * factor)
                 num_valid_samples += tf.reduce_sum(mask)
             
             # Average over valid entries
@@ -493,6 +559,49 @@ class Trainer:
         
         return optimizer
     
+    def _pooled_loss_pools(self) -> Dict[str, List[str]]:
+        """{pool name: constituent tasks} for the pools trained on their pooled
+        output (``"loss": "pooled"`` in the pool config)."""
+        config = self.model.config
+        if not config.has_pools:
+            return {}
+        return {
+            name: list(config.get_pool_config(name)['tasks'])
+            for name in config.pool_names
+            if config.get_pool_config(name)['loss'] == 'pooled'
+        }
+
+    def _compute_pool_class_weights(
+        self,
+        dataset: tf.data.Dataset,
+        num_samples_to_check: Optional[int] = None
+    ) -> Dict[str, Dict[int, float]]:
+        """Class weights for each pooled-loss pool, from its pooled training
+        labels ("any constituent positive"), inversely proportional to class
+        frequency as in ``_compute_class_weights``."""
+        pools = self._pooled_loss_pools()
+        if not pools:
+            return {}
+        counts = {name: np.zeros(2, dtype=np.int64) for name in pools}
+        total_samples = 0
+        for inputs, labels_dict in dataset:
+            batch = {t: labels_dict[t].numpy() for ts in pools.values() for t in ts}
+            pooled = self._derive_pooled_labels(batch)
+            for name in pools:
+                y = pooled[name].reshape(-1)
+                y = y[np.isfinite(y) & (y != self.mask_value)].astype(int)
+                counts[name] += np.bincount(y, minlength=2)[:2]
+            total_samples += len(next(iter(batch.values())))
+            if num_samples_to_check is not None and total_samples >= num_samples_to_check:
+                break
+        weights = {}
+        for name, c in counts.items():
+            n = int(c.sum())
+            weights[name] = {k: (n / (2 * int(c[k])) if c[k] else 0.001) for k in (0, 1)}
+            print(f"  Class weights for pool {name} (pooled loss): "
+                  f"{ {k: round(v, 4) for k, v in weights[name].items()} }")
+        return weights
+
     def _derive_pooled_labels(
         self,
         y_true_dict: Dict[str, np.ndarray],
@@ -922,6 +1031,7 @@ class Trainer:
         task_weights: Optional[List[float]] = None,
         task_type_mapping: Optional[Dict[str, str]] = None,
         callbacks: Optional[List[tf.keras.callbacks.Callback]] = None,
+        pool_class_weights: Optional[Dict[str, Dict[int, float]]] = None,
         optimize_thresholds: bool = False,
         checkpoint_dir: Optional[str] = None,
         checkpoint_monitor: str = 'val_loss',
@@ -957,6 +1067,9 @@ class Trainer:
             task_type_mapping: Optional mapping from task name to task-type id for task weighting.
                                If omitted, each task is treated as its own type.
             callbacks: Additional Keras callbacks
+            pool_class_weights: Optional class weights per pool trained with the
+                               pooled loss (``"loss": "pooled"``). If None,
+                               computed from the pooled training labels.
             optimize_thresholds: Whether to find optimal classification thresholds
                                 on validation data (only for binary/multilabel tasks).
                                 If False, returns default thresholds (0.5 for binary/multilabel,
@@ -1033,11 +1146,16 @@ class Trainer:
                 ]
                 self.model._regression_stats = regression_stats
                 
+                if pool_class_weights is None and self._pooled_loss_pools():
+                    print("Computing pooled-loss class weights from training data...")
+                    pool_class_weights = self._compute_pool_class_weights(train_dataset)
+
                 loss_fn = self._build_loss_function(
                     num_tasks=num_tasks,
                     class_weights=class_weights,
                     task_weights=task_weights,
                     task_type_mapping=task_type_mapping,
+                    pool_class_weights=pool_class_weights,
                 )
             
             # Determine steps per epoch
